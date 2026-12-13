@@ -1,0 +1,393 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mecha mk2 viewer</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #20262c; color: #d8dee6; font: 13px/1.4 system-ui, sans-serif; overflow: hidden; }
+  #view { position: fixed; inset: 0; }
+  #view canvas { width: 100% !important; height: 100% !important; display: block; }
+  #view.px canvas { image-rendering: pixelated; }
+  #panel { position: fixed; left: 12px; top: 12px; background: rgba(20, 24, 29, .86); border: 1px solid #3a4450; border-radius: 6px; padding: 10px 12px; width: 230px; }
+  #panel h1 { font-size: 14px; margin: 0 0 6px; }
+  .row { display: flex; gap: 6px; flex-wrap: wrap; margin: 6px 0; align-items: center; }
+  button { background: #2e3742; color: inherit; border: 1px solid #4a5665; border-radius: 4px; padding: 4px 9px; cursor: pointer; font: inherit; }
+  button.on { background: #c2382f; border-color: #e0584f; color: #fff; }
+  label { display: flex; gap: 6px; align-items: center; }
+  input[type=range] { flex: 1; }
+  #stat { color: #9aa6b4; font-size: 12px; white-space: pre-line; margin-top: 6px; }
+  #err { color: #ffb0a8; white-space: pre-wrap; }
+  #hint { display: none; margin: 6px 0; padding: 6px 8px; border: 1px solid #e2a23a; border-radius: 4px; background: rgba(226, 162, 58, .14); color: #f3d9a4; font-size: 12px; width: 100%; text-align: left; }
+  #hint.show { display: block; }
+  #baked.nudge, #inst.nudge { border-color: #e2a23a; box-shadow: 0 0 0 2px rgba(226, 162, 58, .45); }
+  #tip { position: fixed; z-index: 10; max-width: 280px; background: #0f1317; color: #e6ebf2; border: 1px solid #5a6878; border-radius: 6px; padding: 8px 10px; font-size: 12px; line-height: 1.45;
+         box-shadow: 0 6px 18px rgba(0, 0, 0, .45); pointer-events: none; opacity: 0; transition: opacity .12s; }
+  #tip.show { opacity: 1; }
+  #tip b { display: block; color: #e2a23a; margin-bottom: 2px; }
+  #tip i { display: block; color: #9aa6b4; font-style: normal; margin-top: 4px; }
+  [data-tip] { cursor: help; } button[data-tip] { cursor: pointer; }
+</style>
+<script type="importmap">
+{ "imports": { "three": "./lib/three.webgpu.js", "three/webgpu": "./lib/three.webgpu.js", "three/tsl": "./lib/three.tsl.js", "three/addons/": "./lib/jsm/" } }
+</script>
+</head>
+<body>
+<div id="view"></div>
+<div id="panel">
+  <h1>Mecha mk2</h1>
+  <div class="row" id="anims"></div>
+  <div class="row"><button id="play" class="on">Pause</button><label>Speed <input id="speed" type="range" min="0" max="2" step="0.05" value="1"></label></div>
+  <div class="row">
+    <button id="spin">Turntable</button><button id="wire">Wireframe</button><button id="grid" class="on">Floor</button>
+  </div>
+  <div class="row"><button id="ps1">PS1 look</button><button id="crowd">&times;100 crowd</button><button id="crowd500">&times;500</button><button id="crowd1000">&times;1000</button><button id="crowd5000">&times;5000</button><button id="baked">Baked</button><button id="cull">Culling</button><button id="inst">Instanced</button><button id="lod">LOD</button></div>
+  <button id="hint" type="button"></button>
+  <div class="row"><button id="wobble">Wobble</button><button id="warp">Warp</button><button id="dither">Dither</button><button id="px">320&times;240</button><button id="vlit">Vertex light</button><button id="fog">Fog</button></div>
+  <div id="stat" tabindex="0">loading&hellip;</div><div id="perf" tabindex="0" style="color:#e2a23a;font-size:12px;white-space:pre-line;margin-top:4px"></div><div id="err"></div>
+</div>
+<div id="tip" role="tooltip"></div>
+<script type="module">
+import * as THREE from 'three';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { clone as cloneRig } from 'three/addons/utils/SkeletonUtils.js';
+import { MODELS } from './models.js';
+import { modelViewProjection, uniform, uv, varying, texture, vec4, floor as snap, mix, pass, renderOutput, screenCoordinate, normalWorld, vec3, max, dot, clamp,
+         attribute, textureLoad, ivec2, int, float, mod, fract, positionGeometry, normalGeometry, normalize, transformNormalToView, modelNormalMatrix } from 'three/tsl';
+
+const $ = id => document.getElementById(id), view = $('view'), stat = $('stat');
+const fail = e => { $('err').textContent = String(e && e.stack || e); console.error(e); };
+window.addEventListener('error', e => fail(e.error || e.message)); window.addEventListener('unhandledrejection', e => fail(e.reason));
+
+const FORCE_GL = new URLSearchParams(location.search).has('webgl');      // open index.html?webgl to test the fallback
+const renderer = new THREE.WebGPURenderer({ antialias: true, forceWebGL: FORCE_GL, trackTimestamp: true });   // timestamps: how long the GPU itself spent          // falls back to WebGL 2 where WebGPU is missing
+await renderer.init();
+const backend = renderer.backend && renderer.backend.isWebGPUBackend ? 'WebGPU' : (FORCE_GL ? 'WebGL 2 (forced with ?webgl)' : 'WebGL 2 (WebGPU not available here)');
+view.appendChild(renderer.domElement);
+const scene = new THREE.Scene(); scene.background = new THREE.Color(0x20262c);
+const camera = new THREE.PerspectiveCamera(32, 1, 0.05, 60); camera.position.set(2.6, 1.5, 4.6);
+const controls = new OrbitControls(camera, renderer.domElement); controls.target.set(0, 0.92, 0); controls.enableDamping = true; controls.minDistance = 1; controls.maxDistance = 14; controls.update();
+scene.add(new THREE.HemisphereLight(0xdfe8f5, 0x39404a, 1.6));
+const sun = new THREE.DirectionalLight(0xfff2e0, 2.2); sun.position.set(-2.5, 4, 3); scene.add(sun);
+const rim = new THREE.DirectionalLight(0x88b8ff, 0.7); rim.position.set(3, 2, -4); scene.add(rim);
+const floor = new THREE.GridHelper(8, 16, 0x5a6878, 0x353e49); scene.add(floor);
+
+const state = { current: null, playing: true, speed: 1, spin: false, px: false, wire: false, vlit: false, fog: false, baked: false, cull: false, inst: false, lod: false, lodPx: [100, 36], lodForce: null, loaded: {} };
+
+// ---- the PS1's rendering faults, as node materials and one screen pass. Each has a 0/1 switch.
+const U = { wobble: uniform(0), warp: uniform(0), dither: uniform(0), grid: uniform(new THREE.Vector2(160, 120)) };   // grid: half of 320 x 240
+const made = new Map(), pairOf = new Map();
+// The skill's character lights (its z-up, front -Y directions turned into three.js's y-up): direction to the light, colour.
+const AMBIENT = [.50, .54, .60], norm = d => { const l = Math.hypot(...d); return d.map(x => x / l); };
+const LIGHTS = [[norm([-.5, .6, .8]), [.75, .72, .66]], [norm([.9, .3, -.3]), [.10, .30, .34]]];
+function ps1Material(src, anim = null) {
+  const key = anim ? src.uuid + '|' + anim.id : src;
+  if (made.has(key)) return made.get(key);
+  const m = new THREE.MeshStandardNodeMaterial({ roughness: 1, metalness: 0 }); m.name = src.name; m.side = src.side;
+  if (anim) { m.positionNode = anim.pos; m.normalNode = transformNormalToView(varying(anim.nrm)); }      // instanced: the GPU poses the vertex
+  // Wobble: the console had no sub-pixel precision, so every vertex lands on a whole pixel of a 320 x 240 screen.
+  const clip = modelViewProjection, ndc = clip.xy.div(clip.w), snapped = snap(ndc.mul(U.grid).add(0.5)).div(U.grid);
+  m.vertexNode = vec4(mix(ndc, snapped, U.wobble).mul(clip.w), clip.z, clip.w);
+  // Warp: textures were stepped straight across the screen with no perspective correction. Carrying uv * w and w to the
+  // fragment and dividing cancels the GPU's correction, which leaves the uv interpolated flat in screen space.
+  let tex = null;
+  if (src.map) { const uvw = varying(uv().mul(clip.w)), w = varying(clip.w); tex = texture(src.map, mix(uv(), uvw.div(w), U.warp)); m.colorNode = tex; }
+  else m.color.copy(src.color);
+  // Vertex light: the console lit each vertex once and stored the result as a colour; the texture was multiplied by it and
+  // nothing was lit per pixel. Same lights as the skill's own renderer (ambient plus two directional), worked out per vertex.
+  const v = new THREE.MeshBasicNodeMaterial(); v.name = src.name + '_vlit'; v.side = src.side; v.vertexNode = m.vertexNode;
+  if (anim) v.positionNode = anim.pos;
+  const nW = anim ? normalize(modelNormalMatrix.mul(anim.nrm)) : normalWorld; let light = vec3(...AMBIENT);
+  for (const [dir, col] of LIGHTS) light = light.add(max(dot(nW, vec3(...dir)), 0).mul(vec3(...col)));
+  const vcol = varying(clamp(light, 0, 1.9)); v.colorNode = tex ? tex.rgb.mul(vcol) : vec3(src.color.r, src.color.g, src.color.b).mul(vcol);
+  const pair = { std: m, vlit: v, src }; made.set(key, pair); pairOf.set(m, pair); pairOf.set(v, pair); return pair;
+}
+// Dither: colour was 5 bits a channel; an ordered 4 x 4 pattern was added before the low bits were dropped.
+const BAYER = [-4, 0, -3, 1, 2, -2, 3, -1, -3, 1, -4, 0, 3, -1, 2, -2];
+const bayerTex = new THREE.DataTexture(new Uint8Array(BAYER.map(d => (d + 4) * 32)), 4, 4, THREE.RedFormat, THREE.UnsignedByteType);
+bayerTex.wrapS = bayerTex.wrapT = THREE.RepeatWrapping; bayerTex.magFilter = bayerTex.minFilter = THREE.NearestFilter; bayerTex.needsUpdate = true;
+const pipeline = new THREE.RenderPipeline(renderer); pipeline.outputColorTransform = false;
+const shown = renderOutput(pass(scene, camera).getTextureNode());                                    // display colour, as it would reach the screen
+const offset = texture(bayerTex, screenCoordinate.xy.add(0.5).div(4)).r.mul(255 / 32).sub(4);        // -4 .. 3 per pixel
+const fiveBit = snap(shown.rgb.mul(255).add(offset).div(8)).clamp(0, 31).div(31);
+pipeline.outputNode = vec4(mix(shown.rgb, fiveBit, U.dither), 1);
+const pivot = new THREE.Group(); scene.add(pivot);
+
+function prepare(root, smooth) {
+  let tris = 0, meshes = 0;
+  root.traverse(o => {
+    if (!o.isMesh) return;
+    meshes++; const g = o.geometry; tris += (g.index ? g.index.count : g.attributes.position.count) / 3;
+    for (const m of [].concat(o.material)) {
+      if (m.map && smooth) { m.map.magFilter = THREE.LinearFilter; m.map.minFilter = THREE.LinearMipmapLinearFilter; m.map.generateMipmaps = true; m.map.anisotropy = 8; m.map.needsUpdate = true; }   // the 4096 px texture is filtered
+      else if (m.map) { m.map.magFilter = THREE.NearestFilter; m.map.minFilter = THREE.NearestFilter; m.map.generateMipmaps = false; m.map.anisotropy = 1; m.map.needsUpdate = true; }   // keep the texels square
+    }
+    o.material = ps1Material([].concat(o.material)[0])[state.vlit ? 'vlit' : 'std'];
+    // Culling needs a sphere that always contains the mesh. A block's sphere rides its bone, so it is exact. A skinned
+    // mesh's sphere is from its rest pose and does not follow the limbs, so it is padded once (the geometry is shared).
+    if (!g.boundingSphere) g.computeBoundingSphere();
+    if (o.isSkinnedMesh && !g.userData.padded) { g.boundingSphere.radius *= 1.35; g.userData.padded = true; }
+    o.frustumCulled = state.cull;
+  });
+  return { tris, meshes };
+}
+
+async function load(entry, file = entry.file) {
+  const gltf = await new GLTFLoader().loadAsync(file); const root = gltf.scene; const info = prepare(root, entry.smooth);
+  const mixer = new THREE.AnimationMixer(root); const clip = (entry.clip && gltf.animations.find(c => c.name.startsWith(entry.clip))) || gltf.animations[0];
+  if (clip) mixer.clipAction(clip).play();
+  root.visible = false; pivot.add(root);
+  return { root, mixer, clip, ...info, clips: gltf.animations.map(c => c.name) };
+}
+
+// Crowd: 99 more copies of the model on show, in a 10 x 10 block, each with its own animation player started at a
+// different moment. Nothing is instanced or shared beyond geometry, materials and the texture: this is the plain cost.
+const crowd = { on: false, n: 0, group: null, mixers: [], home: null };
+const COLS = { 100: 10, 500: 25, 1000: 40, 5000: 100 }, GAP = 1.6;                                                    // metres between neighbours
+function clearCrowd() { if (crowd.group) pivot.remove(crowd.group); crowd.group = null; crowd.mixers = []; }
+function buildCrowd(force) {
+  if (state.inst && !force) { clearCrowd(); return; }             // the instanced path draws the crowd itself
+  clearCrowd(); const src = state.loaded[state.shown], n = crowd.n, cols = COLS[n]; crowd.group = new THREE.Group();
+  for (let i = 1; i < n; i++) {
+    const c = cloneRig(src.root); c.visible = true; c.position.set(((i % cols) - (cols - 1) / 2) * GAP, 0, -Math.floor(i / cols) * GAP);
+    if (src.clip) { const mx = new THREE.AnimationMixer(c); mx.clipAction(src.clip).play(); mx.update(i * 0.137); crowd.mixers.push(mx); }
+    crowd.group.add(c);
+  }
+  src.root.position.set(-(cols - 1) / 2 * GAP, 0, 0); pivot.add(crowd.group);
+}
+function setCrowd(n) {                                              // n: 0 (off), 100, 500, 1000 or 5000
+  if (n === 5000) state.inst = true;                                // 5,000 loose copies would be 335,000 objects: instanced only
+  if (!crowd.on && n) crowd.home = { p: camera.position.clone(), t: controls.target.clone() };
+  crowd.on = n > 0; crowd.n = n; $('crowd').classList.toggle('on', n === 100); $('crowd500').classList.toggle('on', n === 500); $('crowd1000').classList.toggle('on', n === 1000); $('crowd5000').classList.toggle('on', n === 5000);
+  for (const k in state.loaded) state.loaded[k].root.position.set(0, 0, 0);
+  if (n) { const cols = COLS[n], rows = n / cols, depth = (rows - 1) * GAP, k = n > 100 ? cols * 0.145 : 1; buildCrowd(); applyWire();
+    camera.position.set(11 * k, 8 * k, 12 * k - (n > 100 ? depth / 2 : 0)); controls.target.set(0, 0.9, -depth / 2); controls.maxDistance = 700; camera.far = 1500; camera.updateProjectionMatrix(); }
+  else { clearCrowd(); if (crowd.home) { camera.position.copy(crowd.home.p); controls.target.copy(crowd.home.t); } controls.maxDistance = 14; }
+  controls.update(); refreshHint(); applyInst().catch(fail);
+}
+
+// ---- Instanced: the whole crowd in ONE draw call, posed on the GPU.
+// The animation is played once here and every bone's matrix at every frame (30 a second) is written into a float texture,
+// three texels a bone (the rows of a 3 x 4 matrix), one row of the texture per frame. Each vertex follows exactly one bone,
+// so the vertex shader reads that bone's rows for this copy's frame and the next, blends them, and moves the vertex.
+// A copy is only a position and a start offset in the cycle; no animation runs on the CPU for it.
+const uFrame = uniform(0), inst = { mesh: null, meshes: [], base: null, counts: [0, 0, 0] };
+// 1,028 and 256 triangles (the full mesh is 2,756). One pair per skeleton: Mixamo's for Walk / Run / Idle, the model's own for Skill walk and Ultra.
+const LOD_FILES = { mixamo: ['models/mk2_lod1.glb', 'models/mk2_lod2.glb'], own: ['models/mk2_skill_lod1.glb', 'models/mk2_skill_lod2.glb'] };
+async function instData(key) {
+  const entry = MODELS.find(m => m.key === key), id = entry.baked ? key + ':baked' : key;
+  if (!state.loaded[id]) state.loaded[id] = await load(entry, entry.baked || entry.file);
+  const L = state.loaded[id]; if (L.inst !== undefined) return L.inst;
+  let sk = null; L.root.traverse(o => { if (o.isSkinnedMesh) sk = o; });
+  if (!sk || !L.clip) return (L.inst = null);
+  // Sample on the clip's own keyframes: between keys the player moves in straight lines, so blending two key samples
+  // reproduces it; sampling at any other rate cuts corners wherever a key falls between two samples.
+  const D = L.clip.duration, tt = L.clip.tracks.reduce((a, t) => t.times.length > a.length ? t.times : a, [0, D]); let step = D;
+  for (let i = 1; i < tt.length; i++) if (tt[i] - tt[i - 1] > 1e-5) step = Math.min(step, tt[i] - tt[i - 1]);
+  // every key and every half-way point: halves the gap the straight-line blend has to cover
+  const n = Math.max(1, Math.round(D / step)) * 2, bones = sk.skeleton.bones, nb = bones.length, data = new Float32Array(n * nb * 12);
+  const t0 = L.mixer.time, keep = L.root.position.clone(), M = new THREE.Matrix4(), inv = new THREE.Matrix4(); L.root.position.set(0, 0, 0);
+  for (let f = 0; f < n; f++) {
+    L.mixer.setTime(f * D / n); L.root.updateWorldMatrix(true, true); inv.copy(L.root.matrixWorld).invert();
+    for (let j = 0; j < nb; j++) {
+      M.copy(inv).multiply(bones[j].matrixWorld).multiply(sk.skeleton.boneInverses[j]).multiply(sk.bindMatrix); const e = M.elements, o = (f * nb + j) * 12;
+      for (let r = 0; r < 3; r++) { data[o + r * 4] = e[r]; data[o + r * 4 + 1] = e[r + 4]; data[o + r * 4 + 2] = e[r + 8]; data[o + r * 4 + 3] = e[r + 12]; }
+    }
+  }
+  L.mixer.setTime(t0); L.root.position.copy(keep);
+  const tex = new THREE.DataTexture(data, nb * 3, n, THREE.RGBAFormat, THREE.FloatType); tex.magFilter = tex.minFilter = THREE.NearestFilter; tex.needsUpdate = true;
+  const aInst = attribute('aInst', 'vec4'), bx = int(attribute('skinIndex', 'uvec4').x).mul(3);              // aInst: this copy's x, y, z and start frame
+  const fpos = mod(uFrame.add(aInst.w), float(n)), f0 = snap(fpos), f1 = mod(f0.add(1), float(n)), k = fract(fpos);
+  const row = r => mix(textureLoad(tex, ivec2(bx.add(r), int(f0))), textureLoad(tex, ivec2(bx.add(r), int(f1))), k);
+  const r0 = row(0), r1 = row(1), r2 = row(2), p4 = vec4(positionGeometry, 1);
+  const anim = { id: id, pos: vec3(dot(r0, p4), dot(r1, p4), dot(r2, p4)).add(aInst.xyz),
+                 nrm: normalize(vec3(dot(r0.xyz, normalGeometry), dot(r1.xyz, normalGeometry), dot(r2.xyz, normalGeometry))) };
+  return (L.inst = { geo: sk.geometry, pair: ps1Material(pairOf.get(sk.material).src, anim), frames: n, duration: D, bones: nb, tris: L.tris, names: bones.map(b => b.name) });
+}
+// LOD: two simpler meshes for copies that are small on screen. They were built from the same tables as the full model,
+// sit on the same skeleton and use the same texture, so the same bone texture poses them. Their bone numbers are looked
+// up by name, in case a file lists the bones in another order.
+async function lodGeos(I) {
+  if (I.lods !== undefined) return I.lods;
+  try {
+    const files = LOD_FILES[I.names.some(n => n.startsWith('mixamorig')) ? 'mixamo' : 'own'], out = [];
+    for (const file of files) {
+      const g = await new GLTFLoader().loadAsync(file); let sk = null; g.scene.traverse(o => { if (o.isSkinnedMesh) sk = o; });
+      const src = sk.geometry.getAttribute('skinIndex'), arr = new (I.geo.getAttribute('skinIndex').array.constructor)(src.count * 4);
+      for (let i = 0; i < src.count; i++) { const j = I.names.indexOf(sk.skeleton.bones[src.getX(i)].name); if (j < 0) throw new Error('bone ' + sk.skeleton.bones[src.getX(i)].name + ' is not in this animation'); arr[i * 4] = j; }
+      const geo = new THREE.BufferGeometry(); for (const k of ['position', 'normal', 'uv']) geo.setAttribute(k, sk.geometry.getAttribute(k));
+      geo.setAttribute('skinIndex', new THREE.BufferAttribute(arr, 4)); geo.setIndex(sk.geometry.index); out.push(geo);
+    }
+    return (I.lods = out);
+  } catch (e) { console.warn('LOD not available for this model:', e); return (I.lods = null); }      // no LOD for this model: carry on without it
+}
+function instGeo(src, a, count) {
+  const g = new THREE.InstancedBufferGeometry(); for (const k of ['position', 'normal', 'uv', 'skinIndex']) g.setAttribute(k, src.getAttribute(k));
+  g.setIndex(src.index); const at = new THREE.InstancedBufferAttribute(a, 4); at.setUsage(THREE.DynamicDrawUsage); g.setAttribute('aInst', at); g.instanceCount = count; return g;
+}
+function makeInst(I, n, cols) {
+  const a = new Float32Array(n * 4);
+  for (let i = 0; i < n; i++) { a[i * 4] = ((i % cols) - (cols - 1) / 2) * GAP; a[i * 4 + 2] = -Math.floor(i / cols) * GAP; a[i * 4 + 3] = (i * 0.137 / I.duration * I.frames) % I.frames; }   // same places and offsets as the cloned crowd
+  inst.base = a; const geos = state.lod && I.lods ? [I.geo, ...I.lods] : [I.geo];
+  return geos.map((src, k) => { const mesh = new THREE.Mesh(instGeo(src, geos.length > 1 ? new Float32Array(n * 4) : a, geos.length > 1 ? 0 : n), I.pair[state.vlit ? 'vlit' : 'std']);
+    mesh.frustumCulled = false; mesh.userData.noCull = true; mesh.userData.I = I; mesh.userData.level = k; return mesh; });
+}
+// Each frame, sort the copies into three bands by how tall they are on screen and hand each band to its mesh.
+const _cam = new THREE.Vector3();
+function assignLOD() {
+  const M = inst.meshes; if (M.length < 3) { inst.counts = [inst.base ? inst.base.length / 4 : 0, 0, 0]; return; }
+  const b = inst.base, n = b.length / 4, H = renderer.domElement.height / renderer.getPixelRatio(), k = 1.84 * H / (2 * Math.tan(camera.fov * Math.PI / 360));   // distance at which a mecha is 1 px tall
+  const d1 = (k / state.lodPx[0]) ** 2, d2 = (k / state.lodPx[1]) ** 2; _cam.copy(camera.position); pivot.worldToLocal(_cam);
+  const arrs = M.map(m => m.geometry.getAttribute('aInst').array), c = [0, 0, 0];
+  for (let i = 0; i < n; i++) {
+    const o = i * 4, dx = b[o] - _cam.x, dy = 0.92 - _cam.y, dz = b[o + 2] - _cam.z, dd = dx * dx + dy * dy + dz * dz;
+    const L = state.lodForce !== null ? state.lodForce : dd < d1 ? 0 : dd < d2 ? 1 : 2, q = c[L]++ * 4, A = arrs[L]; A[q] = b[o]; A[q + 1] = b[o + 1]; A[q + 2] = b[o + 2]; A[q + 3] = b[o + 3];
+  }
+  M.forEach((m, L) => { m.geometry.instanceCount = c[L]; m.geometry.getAttribute('aInst').needsUpdate = true; m.visible = c[L] > 0; }); inst.counts = c;
+}
+async function applyInst() {
+  for (const m of inst.meshes) { pivot.remove(m); m.geometry.dispose(); } inst.meshes = []; inst.mesh = null; inst.base = null;
+  const shown = state.loaded[state.shown]; if (!shown) return;
+  let I = null, lods = null;
+  try { I = state.inst ? await instData(state.current) : null; lods = I && state.lod ? await lodGeos(I) : null; }
+  catch (e) { I = null; fail(e); }                                    // whatever goes wrong, fall back to the plain model: never an empty view
+  if (state.shown && state.loaded[state.shown] !== shown) return;     // the user switched model while this was loading
+  $('inst').classList.toggle('on', state.inst && !!I); $('inst').style.opacity = !state.inst || I ? 1 : .4;
+  $('lod').classList.toggle('on', state.lod && !!lods); $('lod').style.opacity = !state.lod || lods ? 1 : .4;
+  if (!I) { shown.root.visible = true; if (crowd.on && crowd.n <= 1000 && !crowd.group) { buildCrowd(true); applyWire(); } refreshHint(); return; }
+  const n = crowd.on ? crowd.n : 1; clearCrowd(); shown.root.visible = false; shown.root.position.set(0, 0, 0);
+  inst.meshes = makeInst(I, n, crowd.on ? COLS[n] : 1); inst.mesh = inst.meshes[0]; for (const m of inst.meshes) pivot.add(m); assignLOD(); applyWire(); refreshHint();
+}
+
+function refreshHint() {
+  const entry = MODELS.find(m => m.key === state.current), n = crowd.n, h = $('hint');
+  const wantBaked = crowd.on && entry && !!entry.baked && !state.baked && !state.inst, wantInst = crowd.on && !state.inst && !wantBaked;
+  h.classList.toggle('show', wantBaked || wantInst); $('baked').classList.toggle('nudge', wantBaked); $('inst').classList.toggle('nudge', wantInst);
+  h.dataset.action = wantBaked ? 'baked' : 'inst';
+  if (wantBaked) h.textContent = `Use Baked for crowds: x${n} as blocks is ${(n * 67).toLocaleString()} draw calls, baked is ${n.toLocaleString()}. Click here to switch.`;
+  else if (wantInst) h.textContent = `Next step: Instanced draws all ${n.toLocaleString()} in 1 draw call and runs no animation on the CPU. Click here to switch.`;
+}
+
+async function show(key) {
+  // Baked: the same Mixamo animation as one rigid-skinned mesh (1 draw call) instead of 67 bone-parented objects.
+  const entry = MODELS.find(m => m.key === key), useBaked = state.baked && !!entry.baked, id = key + (useBaked ? ':baked' : '');
+  if (!state.loaded[id]) { stat.textContent = 'loading ' + entry.label + '…'; state.loaded[id] = await load(entry, useBaked ? entry.baked : entry.file); }
+  const prev = state.loaded[state.shown], m = state.loaded[id];
+  if (prev && prev !== m && prev.mixer && m.mixer) m.mixer.setTime(prev.mixer.time);          // keep the pose when flipping between the two forms
+  for (const k in state.loaded) state.loaded[k].root.visible = k === id;
+  state.current = key; state.shown = id; if (crowd.on) buildCrowd(); applyWire();
+  for (const b of $('anims').children) b.classList.toggle('on', b.dataset.key === key);
+  $('baked').classList.toggle('on', state.baked); $('baked').style.opacity = entry.baked ? 1 : .4; refreshHint();
+  stat.textContent = `renderer: ${backend}\nthree.js r${THREE.REVISION}\n${entry.label}${useBaked ? ' (baked)' : entry.baked ? ' (blocks)' : ''}: ${m.meshes} meshes, ${m.tris} triangles\nclip: ${m.clip ? m.clip.name + ' (' + m.clip.duration.toFixed(2) + ' s)' : 'none'}`;
+  await applyInst();
+}
+function applyWire() { pivot.traverse(o => { if (o.isMesh) for (const m of [].concat(o.material)) m.wireframe = state.wire; }); }
+
+for (const m of MODELS) { const b = document.createElement('button'); b.textContent = m.label; b.dataset.key = m.key; b.dataset.tip = JSON.stringify(m.tip); b.onclick = () => show(m.key).catch(fail); $('anims').appendChild(b); }
+$('play').onclick = e => { state.playing = !state.playing; e.target.textContent = state.playing ? 'Pause' : 'Play'; e.target.classList.toggle('on', state.playing); };
+$('speed').oninput = e => state.speed = +e.target.value;
+$('spin').onclick = e => { state.spin = !state.spin; e.target.classList.toggle('on', state.spin); };
+$('wire').onclick = e => { state.wire = !state.wire; e.target.classList.toggle('on', state.wire); applyWire(); };
+$('crowd').onclick = () => setCrowd(crowd.n === 100 ? 0 : 100);
+$('crowd500').onclick = () => setCrowd(crowd.n === 500 ? 0 : 500);
+$('crowd1000').onclick = () => setCrowd(crowd.n === 1000 ? 0 : 1000);
+$('crowd5000').onclick = () => setCrowd(crowd.n === 5000 ? 0 : 5000);
+$('baked').onclick = () => { state.baked = !state.baked; show(state.current).catch(fail); };
+// Culling: skip every mesh whose bounding sphere is wholly outside the camera's view. Off = draw everything, seen or not.
+const setCull = on => { state.cull = on; pivot.traverse(o => { if (o.isMesh && !o.userData.noCull) o.frustumCulled = on; }); $('cull').classList.toggle('on', on); };
+$('cull').onclick = () => setCull(!state.cull);
+$('hint').onclick = () => { if ($('hint').dataset.action === 'inst') { state.inst = true; applyInst().catch(fail); } else { state.baked = true; show(state.current).catch(fail); } };
+$('lod').onclick = () => { state.lod = !state.lod; if (state.lod) state.inst = true; applyInst().catch(fail); };   // LOD works on the instanced crowd, so it switches that on
+$('inst').onclick = () => { if (state.inst && crowd.n === 5000) {       // leaving Instanced at 5,000 drops to 1,000 baked, never to loose blocks
+    const home = crowd.home; state.inst = false; state.lod = false; state.baked = true; crowd.on = false; crowd.n = 0; show(state.current).then(() => { setCrowd(1000); crowd.home = home; }).catch(fail); return; }
+  state.inst = !state.inst; if (!state.inst) state.lod = false; applyInst().catch(fail); };
+$('grid').onclick = e => { floor.visible = !floor.visible; e.target.classList.toggle('on', floor.visible); };
+const setPx = on => { state.px = on; $('px').classList.toggle('on', on); view.classList.toggle('px', on); resize(); allOn(); };
+$('px').onclick = () => setPx(!state.px);
+// Fog: distance fades everything to the background colour. The Fog object is always present; "off" pushes it out of reach.
+const FOG = { near: 4.5, far: 13 }; scene.fog = new THREE.Fog(scene.background.getHex(), 1e5, 1e6);
+const setFog = on => { state.fog = on; scene.fog.near = on ? FOG.near : 1e5; scene.fog.far = on ? FOG.far : 1e6; $('fog').classList.toggle('on', on); allOn(); };
+const setVlit = on => { state.vlit = on; pivot.traverse(o => { if (o.isMesh && pairOf.has(o.material)) o.material = pairOf.get(o.material)[on ? 'vlit' : 'std']; }); applyWire(); $('vlit').classList.toggle('on', on); allOn(); };
+$('fog').onclick = () => setFog(!state.fog); $('vlit').onclick = () => setVlit(!state.vlit);
+const isAll = () => fx.wobble && fx.warp && fx.dither && state.px && state.vlit && state.fog, allOn = () => $('ps1').classList.toggle('on', isAll());
+const fx = { wobble: false, warp: false, dither: false };
+const setFx = (k, on) => { fx[k] = on; U[k].value = on ? 1 : 0; $(k).classList.toggle('on', on); allOn(); };
+for (const k of Object.keys(fx)) $(k).onclick = () => setFx(k, !fx[k]);
+$('ps1').onclick = () => { const on = !isAll(); setPx(on); for (const k of Object.keys(fx)) setFx(k, on); setVlit(on); setFog(on); };
+
+function resize() {
+  const w = view.clientWidth, h = view.clientHeight;
+  if (state.px) { renderer.setPixelRatio(1); renderer.setSize(Math.round(240 * w / h), 240, false); }      // 240 lines, stretched with square pixels
+  else { renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2)); renderer.setSize(w, h, false); }
+  camera.aspect = w / h; camera.updateProjectionMatrix();
+}
+window.addEventListener('resize', resize); resize();
+
+const timer = new THREE.Timer(), perf = { frames: 0, worst: 0, t0: performance.now(), last: null, cpu: 0, gpu: 0, gpuFrames: 0, sinceGpu: 0, gpuBusy: false, gpuOff: false };
+renderer.setAnimationLoop(() => {
+  const c0 = performance.now(); timer.update(); const dt = timer.getDelta(), m = state.loaded[state.shown];
+  if (m && state.playing) { m.mixer.update(dt * state.speed); for (const mx of crowd.mixers) mx.update(dt * state.speed); }
+  if (m && inst.mesh) { const I = inst.mesh.userData.I; uFrame.value = (m.mixer.time % I.duration) / I.duration * I.frames; if (inst.meshes.length > 1) assignLOD(); }   // the instanced crowd reads its frame from the same clock
+  if (state.spin) pivot.rotation.y += dt * 0.6;
+  controls.update(); pipeline.render();
+  perf.cpu += performance.now() - c0; perf.sinceGpu++;
+  if (!perf.gpuBusy) { perf.gpuBusy = true; const covered = perf.sinceGpu; perf.sinceGpu = 0;          // the GPU's own clock, read back a little later
+    renderer.resolveTimestampsAsync('render').then(ms => { if (typeof ms === 'number' && ms > 0) { perf.gpu += ms; perf.gpuFrames += covered; } }).catch(() => { perf.gpuOff = true; }).finally(() => { perf.gpuBusy = false; }); }
+  perf.frames++; perf.worst = Math.max(perf.worst, dt * 1000); const now = performance.now();
+  if (now - perf.t0 >= 1000) {                                       // once a second: frames per second and what the renderer drew
+    const r = renderer.info.render, fps = perf.frames * 1000 / (now - perf.t0), cpuMs = perf.cpu / perf.frames, gpuMs = perf.gpuFrames ? perf.gpu / perf.gpuFrames : null, cost = cpuMs + (gpuMs || 0);
+    perf.last = { fps: +fps.toFixed(1), ms: +(1000 / fps).toFixed(2), worstMs: +perf.worst.toFixed(1), drawCalls: r.drawCalls, triangles: r.triangles, copies: crowd.on ? crowd.n : 1, shown: state.shown, cpuMs: +cpuMs.toFixed(2), gpuMs: gpuMs === null ? null : +gpuMs.toFixed(2), couldRunAt: +(1000 / cost).toFixed(0), instanced: !!inst.mesh, lod: inst.meshes.length > 1 ? inst.counts.slice() : null, mixers: (inst.mesh ? 1 : 1 + crowd.mixers.length) };
+    $('perf').textContent = `${perf.last.fps} fps (${perf.last.ms} ms, worst ${perf.last.worstMs} ms)\nframe cost: CPU ${perf.last.cpuMs} ms + GPU ${gpuMs === null ? 'n/a' : perf.last.gpuMs + ' ms'}${gpuMs === null ? '' : ' = ' + cost.toFixed(2) + ' ms (' + Math.round(cost / 16.67 * 100) + '% of a 60 fps frame)'}\n${r.drawCalls} draw calls, ${r.triangles.toLocaleString()} triangles\n${perf.last.mixers.toLocaleString()} animation player${perf.last.mixers === 1 ? '' : 's'} on the CPU${inst.mesh ? ' (instanced: it only keeps time)' : ''}${perf.last.lod ? '\nLOD full / mid / far: ' + perf.last.lod.map(x => x.toLocaleString()).join(' / ') : ''}` + (document.visibilityState === 'visible' ? '' : '\n(page hidden: timing unreliable)');
+    perf.frames = 0; perf.worst = 0; perf.t0 = now; perf.cpu = 0; perf.gpu = 0; perf.gpuFrames = 0;
+  }
+});
+// ---- hover help: every control explains itself on hover or keyboard focus
+const TIPS = {
+  play: ['Pause / Play', 'Stops or resumes the animation. The camera still moves while paused.', 'Pause before comparing effects, so you are looking at the same frame.'],
+  speed: ['Speed', 'Animation speed from 0 to 2 times normal. Drag left to slow a motion down and inspect it.'],
+  spin: ['Turntable', 'Slowly rotates the model (or the whole crowd) so you can watch every side without dragging.'],
+  wire: ['Wireframe', 'Draws triangle edges only. Shows how the model is built: 2,756 triangles in 67 closed parts.'],
+  grid: ['Floor', 'Shows or hides the floor grid. Squares are half a metre; the mecha stands 1.84 m tall.'],
+  ps1: ['PS1 look', 'Turns on all six PlayStation 1 effects below at once, or all off.', 'Wobble, Warp, Dither, 320x240, Vertex light and Fog.'],
+  crowd: ['x100 crowd', 'Adds 99 more copies in a 10 x 10 block, each animating on its own timing, to show what a crowd costs.', 'Use Baked for crowds: blocks cost 67 draw calls per mecha, baked costs 1. Watch the orange readout as you flip it.'],
+  crowd500: ['x500 crowd', 'The same test with 500 copies in a 25 x 20 block.', 'Use Baked: as blocks this is 33,500 draw calls and may stall for a few seconds; baked is 500.'],
+  crowd5000: ['x5000 crowd', 'Five thousand copies in a 100 x 50 block: about 13.8 million triangles a frame.', 'Instanced only: it switches Instanced on, and turning Instanced off here drops back to x1000. As loose objects this would be 335,000 of them.'],
+  crowd1000: ['x1000 crowd', 'A thousand copies in a 40 x 25 block: about 2.76 million triangles.', 'Use Baked: as blocks this is 67,000 draw calls and will crawl; baked is 1,000. Even baked, each copy still runs its own animation on the CPU.'],
+  baked: ['Baked', 'Swaps Walk, Run and Idle between 67 loose blocks and ONE rigid-skinned mesh doing the same motion.', 'Blocks cost 67 draw calls per mecha; baked costs 1. Dimmed on models that are already one mesh.'],
+  wobble: ['Wobble', 'Snaps every vertex to a whole pixel of a 320 x 240 screen, as the PS1 did.', 'Edges jitter as things move. Most visible with 320x240 on.'],
+  warp: ['Warp', 'Turns off perspective correction for textures, so they are stepped straight across the screen.', 'The PS1 could not correct for depth. Slight here because the triangles are small.'],
+  dither: ['Dither', 'Cuts colour to 5 bits per channel with the PS1\'s 4 x 4 ordered pattern.', 'Gives the speckled gradients of the era. Best judged at 320x240.'],
+  px: ['320x240', 'Renders 240 lines and stretches them with square pixels: the PS1\'s usual screen size.'],
+  vlit: ['Vertex light', 'Lights each vertex once and multiplies the texture by it; nothing is lit per pixel.', 'How PS1 characters were lit. Uses the same three lights as the skill\'s own renderer.'],
+  fog: ['Fog', 'Fades everything to the background colour between 4.5 m and 13 m from the camera.', 'Zoom out, or turn the crowd on, to see the back rows fade.'],
+  hint: ['Crowd advice', 'Blocks send 67 draw calls per mecha. Baked merges each mecha into one mesh (1 draw call each). Instanced draws the whole crowd in 1 call and animates it on the GPU.', 'Click the hint to take the step it suggests. The motion is the same.'],
+  cull: ['Culling', 'Skips every mesh that is completely outside the camera\'s view, so off-screen mechas cost nothing to draw.', 'Zoom into a crowd and watch draw calls fall. No gain when the whole crowd is in view. Animation still runs for hidden copies.'],
+  lod: ['LOD (level of detail)', 'Copies that are small on screen are drawn with simpler meshes: full (2,756 triangles) when taller than about 100 pixels, mid (1,028) down to about 36 pixels, far (256) beyond.', 'Works on the instanced crowd and switches it on. Watch triangles and GPU time fall; zoom in and out to see copies change band. The readout shows how many are in each.'],
+  inst: ['Instanced', 'Draws every copy in ONE draw call and poses them on the GPU from a texture of bone positions. No animation runs on the CPU.', 'Uses the baked mesh. Copies differ only in position and where they are in the cycle. Culling has no effect on it: it is a single draw.'],
+  stat: ['Model details', 'Which renderer is running (WebGPU, or WebGL 2 as a fallback), the three.js version, and the model on show: how many separate meshes it is, its triangles and its animation clip.'],
+  perf: ['Performance', 'Updated once a second. Frames per second stop at the display\'s rate (usually 60), so the second line gives the real cost: how long the CPU spent preparing a frame plus how long the GPU spent drawing it.', 'Frame cost is not capped: compare it between toggles even when fps reads 60. Under 16.7 ms means 60 fps is safe. Then draw calls, triangles and animation players.'],
+};
+for (const [id, t] of Object.entries(TIPS)) { const el = $(id); if (el) el.dataset.tip = JSON.stringify(t); }
+const tip = $('tip'); let tipFor = null;
+function showTip(el) {
+  const [title, body, note] = JSON.parse(el.dataset.tip); tipFor = el; tip.replaceChildren();
+  const b = document.createElement('b'); b.textContent = title; tip.append(b, document.createTextNode(body));
+  if (note) { const i = document.createElement('i'); i.textContent = note; tip.append(i); }
+  el.setAttribute('aria-describedby', 'tip'); tip.classList.add('show');
+  const r = el.getBoundingClientRect(), panel = $('panel').getBoundingClientRect(), w = tip.offsetWidth, h = tip.offsetHeight;
+  let x = panel.right + 10, y = r.top + r.height / 2 - h / 2;                                  // beside the panel, level with the control
+  if (x + w > innerWidth - 8) { x = Math.max(8, Math.min(r.left, innerWidth - w - 8)); y = r.bottom + 8; }   // no room: below the control
+  tip.style.left = x + 'px'; tip.style.top = Math.max(8, Math.min(y, innerHeight - h - 8)) + 'px';
+}
+function hideTip(el) { if (el && el !== tipFor) return; if (tipFor) tipFor.removeAttribute('aria-describedby'); tipFor = null; tip.classList.remove('show'); }
+for (const el of document.querySelectorAll('[data-tip]')) {
+  el.addEventListener('pointerenter', () => showTip(el)); el.addEventListener('pointerleave', () => hideTip(el));
+  el.addEventListener('focus', () => showTip(el)); el.addEventListener('blur', () => hideTip(el));
+}
+window.addEventListener('keydown', e => { if (e.key === 'Escape') hideTip(); });
+await show('walking');
+window.__viewer = { state, backend, MODELS, fx, U, scene, crowd, perf, TIPS, camera, controls, inst, uFrame };                        // for checks from the console
+</script>
+</body>
+</html>
